@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "pinfo.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -700,4 +701,58 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+// Copy up to max non-UNUSED processes into user buffer ubuf.
+// Returns the number of processes written, or -1 on error.
+int
+kgetprocs(uint64 ubuf, int max)
+{
+  struct proc *p;
+  struct proc *cur = myproc();
+  struct pinfo *kbuf;
+  int count = 0;
+  int limit;
+  int max_per_page = (int)(PGSIZE / sizeof(struct pinfo));
+
+  if (ubuf == 0 || max < 0)
+    return -1;
+
+  if (max == 0)
+    return 0;
+
+  limit = max;
+  if (limit > NPROC)
+    limit = NPROC;
+  if (limit > max_per_page)
+    limit = max_per_page;
+
+  kbuf = (struct pinfo *)kalloc();
+  if (kbuf == 0)
+    return -1;
+  memset(kbuf, 0, PGSIZE);
+
+  acquire(&wait_lock);
+  for (p = proc; p < &proc[NPROC] && count < limit; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      kbuf[count].pid = p->pid;
+      kbuf[count].ppid = (p->parent != 0) ? p->parent->pid : 0;
+      kbuf[count].state = p->state;
+      kbuf[count].sz = p->sz;
+      safestrcpy(kbuf[count].name, p->name, sizeof(kbuf[count].name));
+      count++;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+
+  if (count > 0 &&
+      copyout(cur->pagetable, cur->sz, ubuf, (char *)kbuf,
+              (uint64)count * sizeof(struct pinfo)) < 0) {
+    kfree(kbuf);
+    return -1;
+  }
+
+  kfree(kbuf);
+  return count;
 }
