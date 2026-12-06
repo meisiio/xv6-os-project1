@@ -39,29 +39,16 @@ static void
 test_children_and_ps(void)
 {
   int mypid = getpid();
-  int c1, c2, c3, ps_pid;
+  int c1, c2 = -1, c3, ps_pid;
+  int pfd[2];
+  int pipe_ok = 0;
   int alive = 0;
 
   printf("\n--- Test 1: fork children (SLEEPING + busy) & run ps ---\n");
 
-  c1 = fork();
-  if (c1 == 0) {
-    pause(200);
-    exit(0);
-  }
-  check(c1 > 0, "fork sleeping child 1");
-  if (c1 > 0)
-    alive++;
-
-  c2 = fork();
-  if (c2 == 0) {
-    pause(200);
-    exit(0);
-  }
-  check(c2 > 0, "fork sleeping child 2");
-  if (c2 > 0)
-    alive++;
-
+  // Fork busy child FIRST so it sits before c1/c2 in proc[].
+  // On CPUS=1, after a tick preempts c3 and runs wakeup(&ticks),
+  // c1 gets a turn to return to SLEEPING before pstest/ps runs.
   c3 = fork();
   if (c3 == 0) {
     int start = uptime();
@@ -74,33 +61,74 @@ test_children_and_ps(void)
   if (c3 > 0)
     alive++;
 
-  // Give children time to enter pause() / busy loop
-  pause(5);
+  // Child 1: timer sleep via pause() (sleeps on &ticks)
+  c1 = fork();
+  if (c1 == 0) {
+    pause(200);
+    exit(0);
+  }
+  check(c1 > 0, "fork timer-sleeping child 1");
+  if (c1 > 0)
+    alive++;
 
-  int n = getprocs(procs, NPROC);
+  // Child 2: I/O sleep via pipe read() (never woken by timer ticks)
+  if (pipe(pfd) == 0) {
+    pipe_ok = 1;
+    c2 = fork();
+    if (c2 == 0) {
+      char ch;
+      close(pfd[1]);
+      read(pfd[0], &ch, 1);
+      close(pfd[0]);
+      exit(0);
+    }
+  }
+  check(c2 > 0, "fork pipe-sleeping child 2");
+  if (c2 > 0)
+    alive++;
+
+  // Poll briefly until both sleeping children are in SLEEPING state
+  // (avoids snapping right at the wakeup(&ticks) thundering-herd instant).
+  int n = 0;
+  struct pinfo *p1 = 0, *p2 = 0, *p3 = 0;
+  int deadline = uptime() + 20;
+  while (uptime() < deadline) {
+    n = getprocs(procs, NPROC);
+    if (n < 0)
+      break;
+    p1 = find_proc(procs, n, c1);
+    p2 = find_proc(procs, n, c2);
+    p3 = find_proc(procs, n, c3);
+    if (p1 && p1->state == ST_SLEEPING &&
+        p2 && p2->state == ST_SLEEPING &&
+        p3 && (p3->state == ST_RUNNING || p3->state == ST_RUNNABLE))
+      break;
+  }
+
   check(n >= 6, "getprocs sees init, sh, pstest, and 3 children (>= 6)");
 
   struct pinfo *p_init = find_proc(procs, n, 1);
   check(p_init != 0 && p_init->ppid == 0, "init (PID 1) has PPID 0");
 
-  struct pinfo *p1 = find_proc(procs, n, c1);
   check(p1 != 0 && p1->ppid == mypid && p1->state == ST_SLEEPING,
-        "child 1 has correct PPID and state SLEEPING");
+        "child 1 (pause) has correct PPID and state SLEEPING");
 
-  struct pinfo *p2 = find_proc(procs, n, c2);
   check(p2 != 0 && p2->ppid == mypid && p2->state == ST_SLEEPING,
-        "child 2 has correct PPID and state SLEEPING");
+        "child 2 (pipe read) has correct PPID and state SLEEPING");
 
-  struct pinfo *p3 = find_proc(procs, n, c3);
   check(p3 != 0 && p3->ppid == mypid &&
             (p3->state == ST_RUNNING || p3->state == ST_RUNNABLE),
-        "child 3 has correct PPID and state RUNNING/RUNNABLE");
+        "child 3 (busy) has correct PPID and state RUNNING/RUNNABLE");
 
-  printf("\nExpected parent PID=%d, sleeping=%d,%d, busy=%d:\n",
-         mypid, c1, c2, c3);
+  printf("\nExpected parent PID=%d, busy=%d, sleeping=%d,%d:\n",
+         mypid, c3, c1, c2);
 
   ps_pid = fork();
   if (ps_pid == 0) {
+    if (pipe_ok) {
+      close(pfd[0]);
+      close(pfd[1]);
+    }
     char *argv[] = {"ps", 0};
     exec("ps", argv);
     fprintf(2, "pstest: exec ps failed\n");
@@ -125,7 +153,11 @@ test_children_and_ps(void)
       break;
   }
 
-  // Terminate the 3 test children early so pstest finishes fast
+  // Close pipe write-end so c2 gets EOF and exits cleanly; kill c1 & c3
+  if (pipe_ok) {
+    close(pfd[0]);
+    close(pfd[1]);
+  }
   if (c1 > 0)
     kill(c1);
   if (c2 > 0)
@@ -139,7 +171,6 @@ test_children_and_ps(void)
     alive--;
   }
 }
-
 static void
 test_zombie_lifecycle(void)
 {
