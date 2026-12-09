@@ -128,6 +128,9 @@ kexec(char *path, char **argv)
     if (*s == '/')
       last = s + 1;
   safestrcpy(p->name, last, sizeof(p->name));
+#ifdef SCHEDULER_MLFQ
+  mlfq_on_exec(p);
+#endif
 
   // Commit to the user image.
   oldpagetable = p->pagetable;

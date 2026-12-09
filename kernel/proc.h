@@ -83,11 +83,18 @@ struct proc {
   struct spinlock lock;
 
   // p->lock must be held when using these:
-  enum procstate state; // Process state
-  void *chan;           // If non-zero, sleeping on chan
-  int killed;           // If non-zero, have been killed
-  int xstate;           // Exit status to be returned to parent's wait
-  int pid;              // Process ID
+  enum procstate state;    // Process state
+  void *chan;              // If non-zero, sleeping on chan
+  int killed;              // If non-zero, have been killed
+  int xstate;              // Exit status to be returned to parent's wait
+  int pid;                 // Process ID
+  int queue;               // MLFQ queue level: 1 (RR), 2 (SJF), 3 (FCFS)
+  uint queue_enter_tick;   // Tick when process last entered its queue
+  uint64 queue_enter_seq;  // Monotonic tie-breaker for same-tick FCFS entry
+  int wait_time;           // Ticks spent RUNNABLE waiting for CPU
+  int burst_time;          // Estimated burst time for Q2 approx. SJF
+  int confidence;          // Confidence (0..100) for Q2 approx. SJF
+  int quantum_ticks;       // Ticks used in current Q1 RR quantum
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
