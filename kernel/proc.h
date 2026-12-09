@@ -95,6 +95,11 @@ struct proc {
   int burst_time;          // Estimated burst time for Q2 approx. SJF
   int confidence;          // Confidence (0..100) for Q2 approx. SJF
   int quantum_ticks;       // Ticks used in current Q1 RR quantum
+  int nice;                // CFS nice value (-20..19, default 0)
+  uint64 weight;           // CFS scheduling weight derived from nice
+  uint64 vruntime;         // CFS virtual runtime (scaled by CFS_VRUNTIME_SCALE)
+  int cfs_slice;           // CFS dynamic time slice for current turn (ticks)
+  int cfs_ticks;           // Ticks consumed in current CFS slice
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

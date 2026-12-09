@@ -131,3 +131,13 @@ sys_setburst(void)
   argint(2, &confidence);
   return ksetburst(pid, burst_time, confidence);
 }
+
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  return ksetnice(pid, nice);
+}

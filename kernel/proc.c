@@ -94,6 +94,71 @@ struct sjf_cand {
 };
 #endif
 
+// Official Linux prio_to_weight table for nice values -20..19
+// (nice 0 => 1024; each +1 step reduces weight by ~20%, factor ~1.25).
+static const uint64 cfs_prio_to_weight[40] = {
+  /* -20 */ 88761, 71755, 56483, 46273, 36291,
+  /* -15 */ 29154, 23254, 18705, 14949, 11916,
+  /* -10 */  9548,  7620,  6100,  4904,  3906,
+  /*  -5 */  3121,  2501,  1991,  1586,  1277,
+  /*   0 */  1024,   820,   655,   526,   423,
+  /*   5 */   335,   272,   215,   172,   137,
+  /*  10 */   110,    87,    70,    56,    45,
+  /*  15 */    36,    29,    23,    18,    15,
+};
+
+static uint64
+cfs_weight_for_nice(int nice)
+{
+  if (nice < CFS_MIN_NICE)
+    nice = CFS_MIN_NICE;
+  if (nice > CFS_MAX_NICE)
+    nice = CFS_MAX_NICE;
+  return cfs_prio_to_weight[nice - CFS_MIN_NICE];
+}
+
+#ifdef SCHEDULER_CFS
+// Compute the minimum vruntime across all RUNNABLE or RUNNING processes.
+// Caller must NOT hold any p->lock.
+static uint64
+cfs_min_vruntime(void)
+{
+  struct proc *p;
+  uint64 min_vr = 0;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING) {
+      if (!found || p->vruntime < min_vr) {
+        min_vr = p->vruntime;
+        found = 1;
+      }
+    }
+    release(&p->lock);
+  }
+  return found ? min_vr : 0;
+}
+
+// Sum weights of all RUNNABLE or RUNNING processes.
+// Caller must NOT hold any p->lock.
+static uint64
+cfs_total_weight(void)
+{
+  struct proc *p;
+  uint64 total = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING) {
+      total += (p->weight > 0) ? p->weight : CFS_NICE_0_WEIGHT;
+    }
+    release(&p->lock);
+  }
+  return total;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -209,6 +274,11 @@ found:
   p->burst_time = DEFAULT_BURST;
   p->confidence = DEFAULT_CONF;
   p->quantum_ticks = 0;
+  p->nice = 0;
+  p->weight = cfs_weight_for_nice(0);
+  p->vruntime = 0;
+  p->cfs_slice = CFS_MIN_GRANULARITY;
+  p->cfs_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -259,6 +329,11 @@ freeproc(struct proc *p)
   p->burst_time = 0;
   p->confidence = 0;
   p->quantum_ticks = 0;
+  p->nice = 0;
+  p->weight = 0;
+  p->vruntime = 0;
+  p->cfs_slice = 0;
+  p->cfs_ticks = 0;
   p->state = UNUSED;
 }
 
@@ -396,12 +471,19 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+#ifdef SCHEDULER_CFS
+  uint64 min_vr = cfs_min_vruntime();
+#endif
   acquire(&np->lock);
 #ifdef SCHEDULER_MLFQ
   np->queue_enter_tick = mlfq_ticks();
   np->queue_enter_seq = mlfq_next_seq();
   np->wait_time = 0;
   np->quantum_ticks = 0;
+#elif defined(SCHEDULER_CFS)
+  if (np->vruntime < min_vr)
+    np->vruntime = min_vr;
+  np->cfs_ticks = 0;
 #endif
   np->state = RUNNABLE;
   release(&np->lock);
@@ -694,6 +776,68 @@ scheduler(void)
       asm volatile("wfi");
     }
   }
+#elif defined(SCHEDULER_CFS)
+  c->proc = 0;
+  for (;;) {
+    intr_on();
+    intr_off();
+
+    int best_idx = -1;
+    uint64 best_vr = 0;
+    int best_pid = 0;
+    uint64 total_weight = 0;
+    int saw_runnable = 0;
+    int found = 0;
+
+    // Linear scan for RUNNABLE process with lowest vruntime (tie-break: lowest pid)
+    // while accumulating total active weight for dynamic slice calculation.
+    for (int idx = 0; idx < NPROC; idx++) {
+      p = &proc[idx];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE || p->state == RUNNING) {
+        total_weight += (p->weight > 0) ? p->weight : CFS_NICE_0_WEIGHT;
+      }
+      if (p->state == RUNNABLE) {
+        saw_runnable = 1;
+        if (best_idx < 0 ||
+            p->vruntime < best_vr ||
+            (p->vruntime == best_vr && p->pid < best_pid)) {
+          best_idx = idx;
+          best_vr = p->vruntime;
+          best_pid = p->pid;
+        }
+      }
+      release(&p->lock);
+    }
+
+    if (best_idx >= 0) {
+      p = &proc[best_idx];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        uint64 w = (p->weight > 0) ? p->weight : CFS_NICE_0_WEIGHT;
+        uint64 slice = (total_weight > 0)
+                           ? (((uint64)CFS_SCHED_LATENCY * w) / total_weight)
+                           : (uint64)CFS_SCHED_LATENCY;
+        if (slice < CFS_MIN_GRANULARITY)
+          slice = CFS_MIN_GRANULARITY;
+        p->cfs_slice = (int)slice;
+        p->cfs_ticks = 0;
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+
+        mycpu()->intena = 0;
+        c->proc = 0;
+        found = 1;
+      }
+      release(&p->lock);
+    }
+
+    if (!found && !saw_runnable) {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
+    }
+  }
 #else
   c->proc = 0;
   for (;;) {
@@ -771,6 +915,8 @@ yield(void)
 #ifdef SCHEDULER_MLFQ
   p->wait_time = 0;
   p->quantum_ticks = 0;
+#elif defined(SCHEDULER_CFS)
+  p->cfs_ticks = 0;
 #endif
   sched();
   release(&p->lock);
@@ -847,6 +993,8 @@ wakeup(void *chan)
   struct proc *p;
 #ifdef SCHEDULER_MLFQ
   uint now = mlfq_ticks();
+#elif defined(SCHEDULER_CFS)
+  uint64 min_vr = cfs_min_vruntime();
 #endif
 
   for (p = proc; p < &proc[NPROC]; p++) {
@@ -864,6 +1012,10 @@ wakeup(void *chan)
         p->queue_enter_tick = now;
         p->queue_enter_seq = mlfq_next_seq();
         p->wait_time = 0;
+#elif defined(SCHEDULER_CFS)
+        if (p->vruntime < min_vr)
+          p->vruntime = min_vr;
+        p->cfs_ticks = 0;
 #endif
       }
     }
@@ -882,6 +1034,10 @@ kkill(int pid)
   if (pid == 0)
     return -1;
 
+#ifdef SCHEDULER_CFS
+  uint64 min_vr = cfs_min_vruntime();
+#endif
+
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->pid == pid) {
@@ -893,6 +1049,10 @@ kkill(int pid)
         p->queue_enter_tick = mlfq_ticks();
         p->queue_enter_seq = mlfq_next_seq();
         p->wait_time = 0;
+#elif defined(SCHEDULER_CFS)
+        if (p->vruntime < min_vr)
+          p->vruntime = min_vr;
+        p->cfs_ticks = 0;
 #endif
       }
       release(&p->lock);
@@ -979,7 +1139,12 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
+#ifdef SCHEDULER_CFS
+    printk("%d %s %s nice=%d vruntime=%lu", p->pid, state, p->name,
+           p->nice, p->vruntime);
+#else
     printk("%d %s %s", p->pid, state, p->name);
+#endif
     printk("\n");
   }
 }
@@ -1073,6 +1238,68 @@ ksetburst(int pid, int burst_time, int confidence)
   }
   return -1;
 }
+
+// Change nice value (-20..19) and corresponding CFS weight for process pid.
+// Returns 0 on success, -1 if pid or nice is invalid.
+int
+ksetnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (pid <= 0 || nice < CFS_MIN_NICE || nice > CFS_MAX_NICE)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = cfs_weight_for_nice(nice);
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+#ifdef SCHEDULER_CFS
+// Called on each CPU's timer interrupt under SCHEDULER=CFS.
+// Advances the running process's vruntime and yields once its slice expires.
+void
+cfs_on_timer(void)
+{
+  struct proc *p = myproc();
+  if (p == 0)
+    return;
+
+  uint64 total_weight = cfs_total_weight();
+  int should_yield = 0;
+
+  acquire(&p->lock);
+  uint64 w = (p->weight > 0) ? p->weight : CFS_NICE_0_WEIGHT;
+  uint64 delta = ((uint64)CFS_NICE_0_WEIGHT * (uint64)CFS_VRUNTIME_SCALE) / w;
+  if (delta == 0)
+    delta = 1;
+  p->vruntime += delta;
+  p->cfs_ticks++;
+
+  uint64 slice = (total_weight > 0)
+                     ? (((uint64)CFS_SCHED_LATENCY * w) / total_weight)
+                     : (uint64)CFS_SCHED_LATENCY;
+  if (slice < CFS_MIN_GRANULARITY)
+    slice = CFS_MIN_GRANULARITY;
+  p->cfs_slice = (int)slice;
+
+  if (p->cfs_ticks >= p->cfs_slice) {
+    p->cfs_ticks = 0;
+    should_yield = 1;
+  }
+  release(&p->lock);
+
+  if (should_yield)
+    yield();
+}
+#endif
 
 #ifdef SCHEDULER_MLFQ
 // Called once per global clock tick (from clockintr on CPU 0).

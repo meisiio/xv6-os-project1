@@ -21,3 +21,11 @@
 #define AGING_TICKS   800 // RUNNABLE wait ticks before promotion
 #define DEFAULT_BURST 2   // Default burst time for Queue 2 SJF
 #define DEFAULT_CONF  50  // Default confidence (0..100) for Queue 2 SJF
+
+// CFS scheduler parameters
+#define CFS_MIN_NICE        (-20)
+#define CFS_MAX_NICE        19
+#define CFS_NICE_0_WEIGHT   1024
+#define CFS_VRUNTIME_SCALE  1000 // Fixed-point scale for integer vruntime math
+#define CFS_SCHED_LATENCY   12   // Scheduling period L in ticks
+#define CFS_MIN_GRANULARITY 2    // Minimum time slice in ticks
