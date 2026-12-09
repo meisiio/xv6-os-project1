@@ -704,32 +704,11 @@ scheduler(void)
           break;
         }
         release(&p->lock);
+        // Selected candidate was claimed by another CPU (or promoted);
+        // re-scan fresh from Q1/Q2 instead of using a stale candidate list.
+        break;
       }
-
-      // Multi-core fallback: if the chosen candidate was claimed by another CPU,
-      // try any remaining RUNNABLE Queue 2 candidate before falling through.
-      if (!found) {
-        for (int i = 0; i < ncand; i++) {
-          p = &proc[cand[i].idx];
-          acquire(&p->lock);
-          if (p->state == RUNNABLE && p->queue == MLFQ_Q_SJF) {
-            p->state = RUNNING;
-            p->wait_time = 0;
-            p->quantum_ticks = 0;
-            c->proc = p;
-            swtch(&c->context, &p->context);
-
-            mycpu()->intena = 0;
-            c->proc = 0;
-            found = 1;
-            release(&p->lock);
-            break;
-          }
-          release(&p->lock);
-        }
-      }
-      if (found)
-        continue;
+      continue;
     }
 
     // --- Queue 3 (Lowest priority): Non-preemptive FCFS ---
